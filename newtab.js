@@ -74,7 +74,7 @@ const SHARED_KEYS = new Set([
   'showSearch', 'searchTabs', 'searchScale', 'searchTransparent', 'engine',
   'weatherOn', 'weatherScale', 'weatherView', 'weatherPlaces', 'weatherActive', 'weatherShowAll', 'weatherTransparent',
   'todoWidget', 'todoScale', 'todoShowDone', 'todoShowInput', 'todoTransparent',
-  'notesWidget', 'notesScale', 'notesTransparent', 'dockCollapsed', 'bgGradient'
+  'notesWidget', 'notesScale', 'notesTransparent', 'dockCollapsed', 'bgGradient', 'accent'
 ]);
 function canonical(v) {
   if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
@@ -88,13 +88,44 @@ function remember(v) {
 }
 const isEcho = (key, change) => written.get(key) === canonical(change.newValue);
 
-// Sync storage allows 120 writes a minute and 8 KB per key; a failed write is
-// logged instead of breaking the control that caused it.
+// Sync storage allows 120 writes a minute and 8 KB per key; if an item (such
+// as a large pins or hidden list in Exact URL mode) exceeds 8 KB, it spills
+// safely into chrome.storage.local instead of silently failing to save.
 const sync = {
-  get: () => chrome.storage.sync.get(DEFAULTS),
-  set: (v) => {
+  get: async () => {
+    const [base, { syncOverflow = {} }] = await Promise.all([
+      chrome.storage.sync.get(DEFAULTS),
+      chrome.storage.local.get('syncOverflow')
+    ]);
+    return { ...base, ...syncOverflow };
+  },
+  set: async (v) => {
     remember(v);
-    return chrome.storage.sync.set(v).catch((err) => console.warn('Saving settings failed', Object.keys(v), err));
+    try {
+      await chrome.storage.sync.set(v);
+      const { syncOverflow } = await chrome.storage.local.get('syncOverflow');
+      if (syncOverflow) {
+        let trimmed = false;
+        for (const k of Object.keys(v)) {
+          if (k in syncOverflow) { delete syncOverflow[k]; trimmed = true; }
+        }
+        if (trimmed) await chrome.storage.local.set({ syncOverflow });
+      }
+    } catch (err) {
+      const { syncOverflow = {} } = await chrome.storage.local.get('syncOverflow');
+      let overflowChanged = false;
+      for (const [k, val] of Object.entries(v)) {
+        try {
+          await chrome.storage.sync.set({ [k]: val });
+          if (k in syncOverflow) { delete syncOverflow[k]; overflowChanged = true; }
+        } catch {
+          syncOverflow[k] = val;
+          overflowChanged = true;
+        }
+      }
+      if (overflowChanged) await chrome.storage.local.set({ syncOverflow });
+      else console.warn('Saving settings failed', Object.keys(v), err);
+    }
   }
 };
 const local = {
@@ -132,6 +163,7 @@ function applyAppearance() {
   root.setProperty('--dim', String(settings.dim / 100));
   root.setProperty('--blur', `${settings.blur}px`);
   root.setProperty('--icon', `${settings.size}px`);
+  root.setProperty('--accent', settings.accent || DEFAULTS.accent);
   $('grid')?.classList.toggle('transparent-icons', !!settings.iconTransparent);
 }
 
@@ -139,6 +171,26 @@ function applyAppearance() {
 function keyFor(u) {
   if (settings.groupBy === 'url') return u.href.replace(/#.*$/, '');
   return u.hostname.replace(/^www\./, '');
+}
+
+function normalizedKey(rawKey, urlFallback = '') {
+  if (settings.groupBy === 'url') return (urlFallback || rawKey || '').replace(/#.*$/, '');
+  if (rawKey && !rawKey.includes('://') && !rawKey.includes('/')) return rawKey.replace(/^www\./, '');
+  try { return new URL(urlFallback || rawKey).hostname.replace(/^www\./, ''); }
+  catch { return (rawKey || '').replace(/^www\./, ''); }
+}
+
+function activeSkipSet() {
+  const set = new Set();
+  for (const h of settings.hidden || []) {
+    set.add(h);
+    set.add(normalizedKey(h));
+  }
+  for (const p of settings.pins || []) {
+    set.add(p.key);
+    set.add(normalizedKey(p.key, p.url));
+  }
+  return set;
 }
 
 function prettyHost(host) {
@@ -217,7 +269,7 @@ async function computeSites(limit) {
     smart: (a, b) => (b.recent - a.recent) || (b.count - a.count)
   }[settings.sortBy] || ((a, b) => b.count - a.count);
 
-  const skip = new Set([...settings.hidden, ...settings.pins.map((p) => p.key)]);
+  const skip = activeSkipSet();
   return [...map.values()]
     .filter((s) => !skip.has(s.key) && s.count > 0)
     .sort(order)
@@ -229,7 +281,7 @@ async function computeSites(limit) {
       // Long page titles ("Inbox (3) - someone@example.com - Gmail") read badly
       // under an icon; fall back to the site name.
       if (!title || title.length > 28) title = prettyHost(u.hostname.replace(/^www\./, ''));
-      return { key: s.key, url, title };
+      return { key: s.key, url, title, iconUrl: s.url };
     });
 }
 
@@ -291,17 +343,31 @@ function isPublicHost(host) {
 // Each icon is fetched once per page; re-rendering the grid (tabs opened or
 // closed, settings changed) reuses it instead of fetching it again.
 const iconCache = new Map();
-function loadIcon(pageUrl) {
-  if (!iconCache.has(pageUrl)) iconCache.set(pageUrl, fetchIcon(pageUrl).catch(() => null));
-  return iconCache.get(pageUrl);
+function loadIcon(pageUrl, fallbackUrl = '') {
+  const cacheKey = fallbackUrl && fallbackUrl !== pageUrl ? `${pageUrl}\0${fallbackUrl}` : pageUrl;
+  if (!iconCache.has(cacheKey)) iconCache.set(cacheKey, fetchIcon(pageUrl, fallbackUrl).catch(() => null));
+  return iconCache.get(cacheKey);
 }
 
-async function fetchIcon(pageUrl) {
-  try {
-    const [own, def] = await Promise.all([bytesOf(chromeFaviconUrl(pageUrl)), chromeDefault()]);
-    if (own && !(def && sameBytes(own.bytes, def.bytes))) return URL.createObjectURL(own.blob);
-  } catch { /* fall through to the icon services */ }
+async function fetchIcon(pageUrl, fallbackUrl = '') {
+  const candidates = fallbackUrl && fallbackUrl !== pageUrl ? [pageUrl, fallbackUrl] : [pageUrl];
+  const defPromise = chromeDefault();
+  for (const candidate of candidates) {
+    try {
+      const [own, def] = await Promise.all([bytesOf(chromeFaviconUrl(candidate)), defPromise]);
+      if (own && !(def && sameBytes(own.bytes, def.bytes))) return URL.createObjectURL(own.blob);
+    } catch { /* try next candidate or fall through to icon services */ }
+  }
   const host = new URL(pageUrl).hostname;
+  if (!fallbackUrl) {
+    const match = lastSites.find((x) => x.iconUrl && x.iconUrl !== pageUrl && x.key === host.replace(/^www\./, ''));
+    if (match) {
+      try {
+        const [own, def] = await Promise.all([bytesOf(chromeFaviconUrl(match.iconUrl)), defPromise]);
+        if (own && !(def && sameBytes(own.bytes, def.bytes))) return URL.createObjectURL(own.blob);
+      } catch { /* fall through */ }
+    }
+  }
   if (!isPublicHost(host)) return null;
   const parent = parentDomain(host);
   const urls = [...serviceUrls(host), ...(parent ? serviceUrls(parent) : [])];
@@ -323,13 +389,58 @@ function colorFor(text) {
   return `hsl(${h} 55% 45%)`;
 }
 
+let undoToastTimer;
+let undoAction = null;
+
+function hideUndoToast() {
+  clearTimeout(undoToastTimer);
+  undoAction = null;
+  const t = $('undoToast');
+  if (t) t.hidden = true;
+}
+
+function showUndoToast(message, onUndo) {
+  clearTimeout(undoToastTimer);
+  undoAction = onUndo;
+  const t = $('undoToast');
+  if (!t) return;
+  $('undoToastText').textContent = message;
+  t.hidden = false;
+  undoToastTimer = setTimeout(hideUndoToast, 4500);
+}
+
 async function togglePin(site) {
-  const pinned = settings.pins.some((p) => p.key === site.key);
+  const norm = normalizedKey(site.key, site.url);
+  const pinned = settings.pins.some((p) => p.key === site.key || normalizedKey(p.key, p.url) === norm);
   settings.pins = pinned
-    ? settings.pins.filter((p) => p.key !== site.key)
+    ? settings.pins.filter((p) => p.key !== site.key && normalizedKey(p.key, p.url) !== norm)
     : [...settings.pins, { key: site.key, url: site.url, title: site.title }];
+  render(lastSites);
   await sync.set({ pins: settings.pins });
-  refresh();
+  if (pinned && !lastSites.some((x) => x.key === site.key)) refresh();
+  else local.set({ cache: { sites: lastSites, sig: signature(), time: Date.now() } });
+}
+
+async function hideSite(site) {
+  const key = site.key;
+  const label = displayTitle(site) || key;
+  if (settings.hidden.includes(key)) return;
+  settings.hidden = [...settings.hidden, key];
+  render(lastSites);
+  updateHiddenCount();
+  await sync.set({ hidden: settings.hidden });
+  const skip = activeSkipSet();
+  const remaining = lastSites.filter((s) => !openKeys.has(s.key) && !skip.has(s.key)).length;
+  if (remaining < settings.count) refresh();
+  else local.set({ cache: { sites: lastSites, sig: signature(), time: Date.now() } });
+
+  showUndoToast(`Hidden "${label}"`, async () => {
+    settings.hidden = settings.hidden.filter((k) => k !== key);
+    render(lastSites);
+    updateHiddenCount();
+    await sync.set({ hidden: settings.hidden });
+    local.set({ cache: { sites: lastSites, sig: signature(), time: Date.now() } });
+  });
 }
 
 function displayTitle(s) {
@@ -350,7 +461,7 @@ function tile(s, isPinned) {
   const img = el('img');
   img.alt = '';
   img.onload = () => { icon.style.background = ''; icon.classList.add('has-img'); letter.remove(); };
-  loadIcon(s.url).then((src) => { if (src) img.src = src; else img.remove(); });
+  loadIcon(s.url, s.iconUrl).then((src) => { if (src) img.src = src; else img.remove(); });
   icon.append(letter, img);
 
   const pin = el('button', 'pin', '📌');
@@ -361,13 +472,11 @@ function tile(s, isPinned) {
   const hide = el('button', 'hide', '×');
   hide.type = 'button';
   hide.title = isPinned ? 'Unpin' : 'Hide this site';
-  hide.addEventListener('click', async (e) => {
+  hide.addEventListener('click', (e) => {
     e.preventDefault();
     e.stopPropagation();
     if (isPinned) return togglePin(s);
-    settings.hidden = [...new Set([...settings.hidden, s.key])];
-    await sync.set({ hidden: settings.hidden });
-    refresh();
+    hideSite(s);
   });
 
   a.append(icon, el('span', 'label', title), pin, hide);
@@ -421,10 +530,36 @@ function setupOpenTabs() {
   document.addEventListener('visibilitychange', () => { if (!document.hidden) update(); });
 }
 
+function updateScrollFade(scroller) {
+  if (!scroller) return;
+  const max = scroller.scrollWidth - scroller.clientWidth;
+  scroller.classList.toggle('fade-left', scroller.scrollLeft > 4);
+  scroller.classList.toggle('fade-right', max - scroller.scrollLeft > 4);
+}
+
+function enableHorizontalWheel(scroller) {
+  if (!scroller) return;
+  if (!scroller.dataset.wheelWired) {
+    scroller.dataset.wheelWired = '1';
+    scroller.addEventListener('wheel', (e) => {
+      const max = scroller.scrollWidth - scroller.clientWidth;
+      if (max <= 1 || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+      const atStart = scroller.scrollLeft <= 0 && e.deltaY < 0;
+      const atEnd = scroller.scrollLeft >= max - 1 && e.deltaY > 0;
+      if (atStart || atEnd) return;
+      e.preventDefault();
+      scroller.scrollLeft += e.deltaY;
+      updateScrollFade(scroller);
+    }, { passive: false });
+    scroller.addEventListener('scroll', () => updateScrollFade(scroller), { passive: true });
+  }
+  requestAnimationFrame(() => updateScrollFade(scroller));
+}
+
 async function renderRecentStrip() {
   const grid = $('grid');
   grid.querySelector(':scope > .recent-strip')?.remove();
-  if (!settings.showRecent) return;
+  if (!settings.showRecent) { keepWidgetsOnScreen(); return; }
   try {
     const items = await chrome.history.search({ text: '', startTime: Date.now() - 14 * DAY, maxResults: 80 });
     const seen = new Set(settings.hidden || []);
@@ -457,6 +592,8 @@ async function renderRecentStrip() {
     }
     grid.querySelector(':scope > .recent-strip')?.remove();
     grid.prepend(strip);
+    enableHorizontalWheel(strip);
+    keepWidgetsOnScreen();
   } catch { /* history unavailable */ }
 }
 
@@ -467,7 +604,7 @@ function render(sites) {
   grid.replaceChildren();
   // Hidden and pinned keys are filtered here too, so a change made in another
   // tab shows at once without recomputing the list from history.
-  const skip = new Set([...settings.hidden, ...settings.pins.map((p) => p.key)]);
+  const skip = activeSkipSet();
   const shown = sites.filter((s) => !openKeys.has(s.key) && !skip.has(s.key)).slice(0, settings.count);
   const items = [
     ...settings.pins.map((s) => ({ s, pinned: true })),
@@ -476,6 +613,7 @@ function render(sites) {
   for (const it of arrange(items)) grid.append(tile(it.s, it.pinned));
   for (const c of existingControls) grid.append(c);
   $('empty').hidden = items.length > 0;
+  keepWidgetsOnScreen();
   if (settings.showRecent) renderRecentStrip();
 }
 
@@ -545,12 +683,16 @@ function setupGridMenu() {
     closeContextMenus();
   });
 
+  $('undoToastBtn')?.addEventListener('click', () => {
+    const fn = undoAction;
+    hideUndoToast();
+    fn?.();
+  });
+
   $('gmHideBtn').addEventListener('click', async () => {
     if (!targetSite || targetPinned) return;
-    settings.hidden = [...new Set([...settings.hidden, targetSite.key])];
-    await sync.set({ hidden: settings.hidden });
-    refresh();
     closeContextMenus();
+    await hideSite(targetSite);
   });
 
   $('gmAddForm').addEventListener('submit', async (e) => {
@@ -569,14 +711,16 @@ function setupGridMenu() {
     const title = customName || prettyHost(u.hostname.replace(/^www\./, ''));
     const url = u.href;
     settings.hidden = settings.hidden.filter((k) => k !== key);
-    settings.pins = [...settings.pins.filter((p) => p.key !== key), { key, url, title }];
+    settings.pins = [...settings.pins.filter((p) => p.key !== key && normalizedKey(p.key, p.url) !== key), { key, url, title }];
     const upd = { pins: settings.pins, hidden: settings.hidden };
     if (customName) {
       settings.customTitles = { ...(settings.customTitles || {}), [key]: customName };
       upd.customTitles = settings.customTitles;
     }
+    render(lastSites);
+    updateHiddenCount();
     await sync.set(upd);
-    refresh();
+    local.set({ cache: { sites: lastSites, sig: signature(), time: Date.now() } });
     closeContextMenus();
   });
 }
@@ -720,27 +864,29 @@ function updateBgSettingsUI() {
 
 async function applyBackground() {
   const bg = $('bg');
-  bg.style.backgroundImage = '';
-  bg.style.background = GRADIENTS[settings.bgGradient] || GRADIENTS.forest;
   bg.classList.remove('image');
+  bg.style.removeProperty('--bg-photo');
+  bg.style.background = GRADIENTS[settings.bgGradient] || GRADIENTS.forest;
   showCredit('');
   updateBgSettingsUI();
+
+  const showPhoto = (url, credit = '', link = '') => {
+    bg.style.setProperty('--bg-photo', `url("${url}")`);
+    requestAnimationFrame(() => bg.classList.add('image'));
+    if (credit) showCredit(credit, link);
+  };
 
   const mode = settings.bgMode;
   if (mode === 'custom') {
     const { bgImage } = await local.get('bgImage');
-    if (bgImage) {
-      bg.style.background = '';
-      bg.style.backgroundImage = `url("${bgImage}")`;
-      bg.classList.add('image');
-    }
+    if (bgImage && settings.bgMode === 'custom') showPhoto(bgImage);
     return;
   }
   if (mode !== 'nature') return;
 
   try {
     const images = await bingImages();
-    if (!images.length) return;
+    if (!images.length || settings.bgMode !== 'nature') return;
     const slot = photoSlot();
     const { dailyBg } = await local.get('dailyBg');
     let pick = slot && dailyBg?.slot === slot && dailyBg.image;
@@ -753,10 +899,8 @@ async function applyBackground() {
 
     const img = new Image();
     img.onload = () => {
-      bg.style.background = '';
-      bg.style.backgroundImage = `url("${pick.url}")`;
-      bg.classList.add('image');
-      showCredit(pick.credit, pick.link);
+      if (settings.bgMode !== 'nature') return;
+      showPhoto(pick.url, pick.credit, pick.link);
     };
     img.src = pick.url;
   } catch (err) {
@@ -859,7 +1003,7 @@ function duplicateWidget(type, sourceId) {
     const yPx = Math.min(r.bottom + scrollY + 20, scrollY + vh - 90);
     pos = { x: Math.max(16, r.left) / vw, y: yPx / vh };
   } else {
-    const yPx = Math.min(r.bottom + 14, vh - 90);
+    const yPx = Math.max(12, r.bottom + scrollY + SNAP_GAP);
     pos = { x: Math.max(16, r.left) / vw, y: yPx / vh };
   }
 
@@ -1313,6 +1457,7 @@ function buildInlineForecast(wx, view = 'current') {
       );
       strip.append(col);
     }
+    enableHorizontalWheel(strip);
     return strip;
   }
   if (view === 'daily7' || view === 'long14') {
@@ -1383,6 +1528,7 @@ function renderForecast(wx, place, view = settings.weatherView) {
     );
     hourly.append(h);
   }
+  enableHorizontalWheel(hourly);
 
   const longDaily = view === 'long14';
   const daysLimit = longDaily ? Math.min(14, wx.daily.time.length) : Math.min(8, wx.daily.time.length);
@@ -1692,6 +1838,7 @@ async function showWeather() {
       t.el.querySelector('.w-temp').textContent = '—';
       t.el.querySelector('.w-place').textContent = 'Right-click to add a city';
     }
+    keepWidgetsOnScreen();
     return;
   }
 
@@ -1870,8 +2017,9 @@ function wireSearchEl(box, id) {
       location.href = item.url;
     }
   };
+  const foldText = (s) => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
   const updateQJ = async () => {
-    const q = input.value.trim().toLowerCase();
+    const q = foldText(input.value.trim());
     if (q.length < 1 || editing) { hideQJ(); return; }
     const results = [];
     const seenUrls = new Set();
@@ -1883,7 +2031,7 @@ function wireSearchEl(box, id) {
           const url = t.url || '';
           if (!/^https?:/.test(url)) continue;
           const title = cleanTitle(t.title || '');
-          if (title.toLowerCase().includes(q) || url.toLowerCase().includes(q)) {
+          if (foldText(title).includes(q) || foldText(url).includes(q)) {
             let host = '';
             try { host = new URL(url).hostname.replace(/^www\./, ''); } catch {}
             results.push({ title: title || host, host, url, tabId: t.id, windowId: t.windowId });
@@ -1900,7 +2048,7 @@ function wireSearchEl(box, id) {
       if (seenKeys.has(s.key)) continue;
       seenKeys.add(s.key);
       const title = displayTitle(s);
-      if (title.toLowerCase().includes(q) || s.key.toLowerCase().includes(q) || s.url.toLowerCase().includes(q)) {
+      if (foldText(title).includes(q) || foldText(s.key).includes(q) || foldText(s.url).includes(q)) {
         let host = s.key;
         try { host = new URL(s.url).hostname.replace(/^www\./, ''); } catch {}
         if (seenUrls.has(host)) continue;
@@ -1929,10 +2077,14 @@ function wireSearchEl(box, id) {
     qjTimer = setTimeout(updateQJ, 80);
   });
   input.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && (input.value || !qj.hidden)) {
+      e.stopPropagation();
+      if (!qj.hidden) { e.preventDefault(); hideQJ(); }
+      return;
+    }
     if (qj.hidden || !qjItems.length) return;
     if (e.key === 'ArrowDown') { e.preventDefault(); qjIndex = (qjIndex + 1) % qjItems.length; highlightQJ(); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); qjIndex = (qjIndex <= 0 ? qjItems.length - 1 : qjIndex - 1); highlightQJ(); }
-    else if (e.key === 'Escape') { e.stopPropagation(); hideQJ(); }
     else if (e.key === 'Enter' && qjIndex >= 0) { e.preventDefault(); activateQJ(qjItems[qjIndex]); }
   });
   input.addEventListener('blur', () => setTimeout(hideQJ, 120));
@@ -2059,14 +2211,40 @@ function setupDock() {
     sync.set({ dockCollapsed: settings.dockCollapsed });
     applyDockState();
   });
+  const widgetInView = (w) => {
+    if (!w || w.hidden) return false;
+    const r = w.getBoundingClientRect();
+    return r.height > 0 && r.bottom > 24 && r.top < document.documentElement.clientHeight - 24;
+  };
+  const pulseWidget = (w, focusEl) => {
+    show(null);
+    w.classList.remove('pulse-focus');
+    void w.offsetWidth;
+    w.classList.add('pulse-focus');
+    setTimeout(() => w.classList.remove('pulse-focus'), 900);
+    focusEl?.focus();
+  };
   for (const b of document.querySelectorAll('.dock-btn[data-panel]')) {
     b.addEventListener('click', () => {
       if (editing) return;
       const id = b.dataset.panel;
+      if (id === 'todoPanel' && $(id).hidden && settings.todoWidget && settings.todoShowInput && widgetInView($('todoWidget'))) {
+        pulseWidget($('todoWidget'), $('todoWidgetInput'));
+        return;
+      }
+      if (id === 'notesPanel' && $(id).hidden && settings.notesWidget && widgetInView($('notesWidget'))) {
+        pulseWidget($('notesWidget'), $('notesWidgetArea'));
+        return;
+      }
       show($(id).hidden ? id : null);
     });
   }
   for (const x of document.querySelectorAll('[data-close]')) x.addEventListener('click', () => show(null));
+  document.addEventListener('pointerdown', (e) => {
+    if (!panels.some((p) => !$(p).hidden)) return;
+    if (e.target.closest('.panel, #dock, #focusPill, .wx-menu')) return;
+    show(null);
+  });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') show(null); });
 }
 
@@ -2109,6 +2287,7 @@ function applyTodoWidget() {
   pinBtn.textContent = settings.todoWidget ? '📌 Pinned' : '📌 Pin';
   pinBtn.title = settings.todoWidget ? 'Unpin widget from page' : 'Pin to page as a permanent widget';
   syncTodoMenu();
+  if ($('restoreTodo')) updateHiddenWidgetsUI();
   keepWidgetsOnScreen();
 }
 
@@ -2131,6 +2310,7 @@ function renderTodos() {
   const open = todos.filter((t) => !t.done).length;
   $('twCount').textContent = open ? `${open} open` : todos.length ? 'All done' : '';
   document.querySelector('[data-panel="todoPanel"]').title = open ? `To-do (${open} open)` : 'To-do';
+  keepWidgetsOnScreen();
 }
 
 function saveTodos() {
@@ -2187,6 +2367,14 @@ async function setupTodos() {
     todos = todos.filter((t) => !t.done);
     saveTodos();
   });
+
+  $('tmHide').addEventListener('click', () => {
+    settings.todoWidget = false;
+    sync.set({ todoWidget: false });
+    applyTodoWidget();
+    applyWidgetPositions();
+    closeContextMenus();
+  });
 }
 
 // Several new tabs can be open at once. Each one takes over changes made in
@@ -2202,6 +2390,17 @@ function setupCrossTabSync() {
         if (document.activeElement !== $('notesWidgetArea')) $('notesWidgetArea').value = val;
       }
       if (fresh('layoutOrder')) { layoutOrder = changes.layoutOrder.newValue || []; render(lastSites); }
+      if ('syncOverflow' in changes) {
+        const ov = changes.syncOverflow.newValue || {};
+        let listChanged = false;
+        for (const k of ['hidden', 'pins', 'customTitles']) {
+          if (k in ov && canonical(settings[k]) !== canonical(ov[k])) {
+            settings[k] = ov[k];
+            listChanged = true;
+          }
+        }
+        if (listChanged) { render(lastSites); updateHiddenCount(); }
+      }
     }
     if (area === 'sync') {
       let list = false;
@@ -2211,6 +2410,7 @@ function setupCrossTabSync() {
       if (list) { render(lastSites); updateHiddenCount(); }
       if (fresh('showRecent')) { settings.showRecent = !!changes.showRecent.newValue; $('showRecent').checked = settings.showRecent; renderRecentStrip(); }
       if (fresh('iconTransparent')) { settings.iconTransparent = !!changes.iconTransparent.newValue; $('iconTransparent').checked = settings.iconTransparent; applyAppearance(); }
+      if (fresh('accent')) { settings.accent = changes.accent.newValue || DEFAULTS.accent; $('accent').value = settings.accent; applyAppearance(); }
       if (fresh('newTab')) { settings.newTab = !!changes.newTab.newValue; $('newTab').checked = settings.newTab; render(lastSites); }
       if (fresh('bgGradient')) { settings.bgGradient = changes.bgGradient.newValue || 'forest'; $('bgGradient').value = settings.bgGradient; applyBackground(); }
       if (fresh('widgetPos') && !editing) { settings.widgetPos = changes.widgetPos.newValue || {}; applyWidgetPositions(); }
@@ -2271,6 +2471,7 @@ function applyNotesWidget() {
   pinBtn.textContent = settings.notesWidget ? '📌 Pinned' : '📌 Pin';
   pinBtn.title = settings.notesWidget ? 'Unpin widget from page' : 'Pin to page as a permanent widget';
   $('nmTransparent').checked = !!settings.notesTransparent;
+  if ($('restoreNotes')) updateHiddenWidgetsUI();
   keepWidgetsOnScreen();
 }
 
@@ -2316,6 +2517,13 @@ async function setupNotes() {
     sync.set({ notesTransparent: settings.notesTransparent });
     applyNotesWidget();
   });
+  $('nmHide').addEventListener('click', () => {
+    settings.notesWidget = false;
+    sync.set({ notesWidget: false });
+    applyNotesWidget();
+    applyWidgetPositions();
+    closeContextMenus();
+  });
 }
 
 // ---------- focus timer ----------
@@ -2355,12 +2563,13 @@ function tickFocus() {
   const left = focus.endAt - Date.now();
   if (left <= 0) {
     const wasBreak = focus.isBreak;
+    const justEnded = left > -15000;
     focus = null;
     chrome.storage.local.remove('focus');
     $('focusTime').textContent = '00:00';
     $('focusPhase').textContent = wasBreak ? 'Break over — ready when you are.' : 'Done! Time for a break.';
-    // Only the tab in front plays the sound, not every open new tab.
-    if (document.visibilityState === 'visible') chime();
+    // Only play the sound if the timer just finished, not long after on next tab open.
+    if (justEnded && document.visibilityState === 'visible') chime();
     tickFocus();
     return;
   }
@@ -2404,7 +2613,7 @@ async function exportBackup() {
     app: 'new-tab-most-visited',
     version: 1,
     exported: new Date().toISOString(),
-    settings: await chrome.storage.sync.get(null),
+    settings: await sync.get(),
     local: await chrome.storage.local.get(['todos', 'notes', 'bgImage', 'layoutOrder'])
   };
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
@@ -2422,7 +2631,7 @@ async function importBackup(file) {
     if (data.app !== 'new-tab-most-visited' || !data.settings) throw new Error('not a backup from this extension');
     const clean = {};
     for (const k of Object.keys(DEFAULTS)) if (k in data.settings) clean[k] = data.settings[k];
-    await chrome.storage.sync.set(clean);
+    await sync.set(clean);
     const loc = {};
     for (const k of ['todos', 'notes', 'bgImage', 'layoutOrder']) if (data.local && k in data.local) loc[k] = data.local[k];
     await chrome.storage.local.set(loc);
@@ -2439,7 +2648,11 @@ function updateHiddenWidgetsUI() {
   $('restoreClock').hidden = !!settings.showClock;
   $('restoreSearch').hidden = !!settings.showSearch;
   $('restoreWeather').hidden = !!settings.weatherOn;
-  $('hiddenWidgetsRow').hidden = !!(settings.showClock && settings.showSearch && settings.weatherOn);
+  $('restoreTodo').hidden = !!settings.todoWidget;
+  $('restoreNotes').hidden = !!settings.notesWidget;
+  $('hiddenWidgetsRow').hidden = !!(
+    settings.showClock && settings.showSearch && settings.weatherOn && settings.todoWidget && settings.notesWidget
+  );
 }
 
 function setupSettings() {
@@ -2480,6 +2693,7 @@ function setupSettings() {
   bind('bgEvery', 'bgEvery', String, async () => { await chrome.storage.local.remove('dailyBg'); applyBackground(); });
   bind('bgGradient', 'bgGradient', String, applyBackground);
   bind('showCredit', 'showCredit', Boolean, () => showCredit(lastCredit.text, lastCredit.link));
+  bind('accent', 'accent', String, applyAppearance);
   bind('dim', 'dim', Number, outputs);
   bind('blur', 'blur', Number, outputs);
   outputs();
@@ -2508,20 +2722,62 @@ function setupSettings() {
     applyWidgetPositions();
     updateHiddenWidgetsUI();
   });
+  $('restoreTodo').addEventListener('click', () => {
+    settings.todoWidget = true;
+    sync.set({ todoWidget: true });
+    applyTodoWidget();
+    applyWidgetPositions();
+    updateHiddenWidgetsUI();
+  });
+  $('restoreNotes').addEventListener('click', () => {
+    settings.notesWidget = true;
+    sync.set({ notesWidget: true });
+    applyNotesWidget();
+    applyWidgetPositions();
+    updateHiddenWidgetsUI();
+  });
   updateHiddenWidgetsUI();
 
-  $('bgFile').addEventListener('change', () => {
+  const readFileAsDataUrl = (file) => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+
+  const compressBgImage = async (file) => {
+    if (file.type === 'image/svg+xml' || file.type === 'image/gif') return readFileAsDataUrl(file);
+    try {
+      const bitmap = await createImageBitmap(file);
+      const maxDim = 2560;
+      const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+      const w = Math.max(1, Math.round(bitmap.width * scale));
+      const h = Math.max(1, Math.round(bitmap.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      canvas.getContext('2d').drawImage(bitmap, 0, 0, w, h);
+      bitmap.close?.();
+      const webp = canvas.toDataURL('image/webp', 0.88);
+      return webp.startsWith('data:image/webp') ? webp : canvas.toDataURL('image/jpeg', 0.88);
+    } catch {
+      return readFileAsDataUrl(file);
+    }
+  };
+
+  $('bgFile').addEventListener('change', async () => {
     const file = $('bgFile').files[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = async () => {
-      await local.set({ bgImage: reader.result });
+    try {
+      const dataUrl = await compressBgImage(file);
+      await local.set({ bgImage: dataUrl });
       settings.bgMode = 'custom';
       $('bgMode').value = 'custom';
       await sync.set({ bgMode: 'custom' });
       applyBackground();
-    };
-    reader.readAsDataURL(file);
+    } catch (err) {
+      console.warn('Custom background load failed', err);
+    }
   });
 
   $('resetLayout').disabled = !layoutOrder.length;
@@ -2548,12 +2804,14 @@ function setupSettings() {
 
 // ---------- free layout of page elements ----------
 // Positions are stored as fractions of the viewport so a layout keeps its
-// proportions on another screen size. Fixed widgets (weather, dock, timer)
-// stay on screen while scrolling; the others scroll with the page.
+// proportions on another screen size. Fixed chrome controls (dock, focus pill)
+// stay on screen while scrolling; page widgets (weather, to-do, notes, clock,
+// search, grid) stay at the top of the page and scroll normally.
 let editing = false;
-const FIXED_WIDGETS = new Set(['weather', 'dock', 'focus', 'todo', 'notes']);
+let layoutReady = false;
+const FIXED_WIDGETS = new Set(['dock', 'focus']);
 const WIDE_WIDGETS = new Set(['grid']);
-const isFixedWidget = (name) => FIXED_WIDGETS.has(name) || name.startsWith('weather-');
+const isFixedWidget = (name) => FIXED_WIDGETS.has(name);
 const isClockWidget = (name) => name === 'clock' || name.startsWith('clock-');
 const widgetEl = (name) => document.querySelector(`[data-widget="${name}"]`);
 
@@ -2585,6 +2843,7 @@ function positionDockBox() {
 }
 
 function applyWidgetPositions() {
+  layoutReady = true;
   const vw = document.documentElement.clientWidth;
   const vh = document.documentElement.clientHeight;
   for (const w of document.querySelectorAll('[data-widget]')) {
@@ -2593,11 +2852,13 @@ function applyWidgetPositions() {
     w.classList.toggle('placed', !!pos);
     w.style.left = pos ? `${pos.x * vw}px` : '';
     w.style.top = pos ? `${pos.y * vh}px` : '';
+    w.style.bottom = '';
+    w.style.marginTop = '';
     w.style.width = pos && pos.w && WIDE_WIDGETS.has(name) ? `${pos.w * vw}px` : '';
   }
   positionClockBoxes();
   positionDockBox();
-  keepWidgetsOnScreen();
+  keepWidgetsOnScreen(true);
 }
 
 // Opens a floating panel beside its anchor, kept inside the window.
@@ -2607,12 +2868,17 @@ function placeNear(panel, anchor) {
   const a = anchor.getBoundingClientRect();
   const p = panel.getBoundingClientRect();
   const m = 10;
+  const isAbs = getComputedStyle(panel).position === 'absolute';
+  const sy = isAbs ? scrollY : 0;
   let left = a.left + a.width / 2 < vw / 2 ? a.left : a.right - p.width;
   left = Math.max(m, Math.min(left, vw - p.width - m));
   panel.style.left = `${left}px`;
   panel.style.right = 'auto';
   if (a.top < vh / 2) {
-    panel.style.top = `${Math.max(m, Math.min(a.bottom + 8, vh - p.height - m))}px`;
+    panel.style.top = `${Math.max(m, Math.min(a.bottom + 8, vh - p.height - m)) + sy}px`;
+    panel.style.bottom = 'auto';
+  } else if (isAbs) {
+    panel.style.top = `${Math.max(m, a.top - p.height - 8) + sy}px`;
     panel.style.bottom = 'auto';
   } else {
     panel.style.bottom = `${Math.max(m, vh - a.top + 8)}px`;
@@ -2908,10 +3174,30 @@ const FLOW_GAP = 10;
 
 // A widget placed near the right or bottom edge can end up outside a smaller
 // window; it is moved back inside without changing the saved position.
-function keepWidgetsOnScreen() {
+function keepWidgetsOnScreen(fromApply = false) {
+  if (!layoutReady) return;
   const vw = document.documentElement.clientWidth;
   const vh = document.documentElement.clientHeight;
   const pad = 12;
+
+  if (!editing && !fromApply) {
+    for (const w of document.querySelectorAll('[data-widget]')) {
+      const name = w.dataset.widget;
+      const pos = settings.widgetPos[name];
+      w.style.bottom = '';
+      w.style.marginTop = '';
+      if (pos) {
+        if (!isClockWidget(name) && name !== 'dock') w.style.left = `${pos.x * vw}px`;
+        w.style.top = `${pos.y * vh}px`;
+      } else {
+        w.style.left = '';
+        w.style.top = '';
+      }
+    }
+    positionClockBoxes();
+    positionDockBox();
+  }
+
   for (const w of document.querySelectorAll('[data-widget].placed')) {
     const r = w.getBoundingClientRect();
     if (r.width && r.right > vw - pad) w.style.left = `${Math.max(pad, vw - r.width - pad)}px`;
@@ -2920,18 +3206,34 @@ function keepWidgetsOnScreen() {
   // Never shift widgets behind the user's back during edit mode.
   if (editing) return;
   // Outside edit mode, keep non-free vertically stacked page widgets from
-  // overlapping if one grows taller (e.g. enabling date, greeting, or scaling).
-  const flow = [...document.querySelectorAll('[data-widget].placed')]
+  // overlapping if one grows taller (e.g. expanded forecast, to-dos, recent strip).
+  const flow = [...document.querySelectorAll('[data-widget]')]
     .filter((w) => !isFixedWidget(w.dataset.widget) && !w.hidden && getComputedStyle(w).display !== 'none')
     .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
   for (let i = 0; i < flow.length; i++) {
-    const upper = flow[i].getBoundingClientRect();
-    const uFree = settings.widgetPos[flow[i].dataset.widget]?.free;
+    const upperEl = flow[i];
+    const upper = upperEl.getBoundingClientRect();
+    if (!upper.width || !upper.height) continue;
+    if (settings.widgetPos[upperEl.dataset.widget]?.free) continue;
     for (let j = i + 1; j < flow.length; j++) {
-      if (uFree || settings.widgetPos[flow[j].dataset.widget]?.free) continue;
-      const lower = flow[j].getBoundingClientRect();
-      if (upper.right > lower.left + 4 && upper.left < lower.right - 4 && upper.bottom + FLOW_GAP > lower.top) {
-        flow[j].style.top = `${upper.bottom + scrollY + FLOW_GAP}px`;
+      const lowerEl = flow[j];
+      if (settings.widgetPos[lowerEl.dataset.widget]?.free) continue;
+      const lower = lowerEl.getBoundingClientRect();
+      if (!lower.width || !lower.height) continue;
+      if (
+        upper.right > lower.left + 4 &&
+        upper.left < lower.right - 4 &&
+        upper.bottom + FLOW_GAP > lower.top &&
+        upper.top < lower.bottom + FLOW_GAP
+      ) {
+        if (getComputedStyle(lowerEl).position === 'absolute') {
+          lowerEl.style.top = `${upper.bottom + scrollY + FLOW_GAP}px`;
+          if (lowerEl.id === 'notesWidget') lowerEl.style.bottom = 'auto';
+        } else {
+          const delta = upper.bottom + FLOW_GAP - lower.top;
+          const curMt = parseFloat(getComputedStyle(lowerEl).marginTop) || 0;
+          lowerEl.style.marginTop = `${curMt + delta}px`;
+        }
       }
     }
   }
@@ -2996,26 +3298,53 @@ function setupLayoutEditing() {
     applyEditSnapshot(prev);
   };
   $('editUndo').addEventListener('click', doUndo);
-  $('resetPositions').addEventListener('click', async () => {
-    pushEditHistory(snapshotEditState());
-    const freshPos = {};
-    (settings.extraWidgets || []).forEach((w, i) => {
-      const y = Math.min(0.18 + i * 0.14, 0.78);
-      freshPos[w.id] = w.type === 'clock' ? { x: 0.65, y, cx: 0.75 } : { x: 0.04, y };
-    });
-    settings.widgetPos = freshPos;
-    layoutChanged = true;
-    await sync.set({ widgetPos: freshPos });
-    applyWidgetPositions();
-    // Re-freeze visible widgets at their reset positions while staying in edit mode so Undo works cleanly.
-    const frozen = { ...settings.widgetPos };
+  const ensureAllWidgetsFrozen = () => {
+    let changed = false;
+    const all = { ...settings.widgetPos };
     for (const w of document.querySelectorAll('[data-widget]')) {
       const name = w.dataset.widget;
-      if (frozen[name] || w.hidden || getComputedStyle(w).display === 'none') continue;
-      frozen[name] = freezeWidget(w);
+      if (all[name] || w.hidden || getComputedStyle(w).display === 'none') continue;
+      all[name] = freezeWidget(w);
+      changed = true;
     }
-    settings.widgetPos = frozen;
+    if (changed) {
+      settings.widgetPos = all;
+      applyWidgetPositions();
+    }
+  };
+  $('resetPositions').addEventListener('click', async () => {
+    pushEditHistory(snapshotEditState());
+    if (scrollY > 0) scrollTo(0, 0);
+    settings.widgetPos = {};
     applyWidgetPositions();
+
+    const vw = document.documentElement.clientWidth;
+    const vh = document.documentElement.clientHeight;
+    const freshPos = {};
+    let wxBottom = (!$('weather').hidden ? $('weather').getBoundingClientRect().bottom : 6) + SNAP_GAP;
+    let srBottom = (!$('searchBox').hidden ? $('searchBox').getBoundingClientRect().bottom : 140) + SNAP_GAP;
+    const srLeft = !$('searchBox').hidden ? $('searchBox').getBoundingClientRect().left : vw * 0.3;
+    let clockIdx = 0;
+    for (const w of settings.extraWidgets || []) {
+      const wEl = widgetEl(w.id);
+      const h = wEl?.getBoundingClientRect().height || 80;
+      if (w.type === 'clock') {
+        freshPos[w.id] = { x: 0.65, y: (56 + clockIdx * 110) / vh, cx: 0.75 };
+        clockIdx++;
+      } else if (w.type === 'search') {
+        freshPos[w.id] = { x: Math.max(16, srLeft) / vw, y: srBottom / vh };
+        srBottom += h + SNAP_GAP;
+      } else {
+        freshPos[w.id] = { x: 22 / vw, y: wxBottom / vh };
+        wxBottom += h + SNAP_GAP;
+      }
+    }
+    settings.widgetPos = freshPos;
+    layoutChanged = true;
+    gridWidthAtStart = widgetEl('grid').getBoundingClientRect().width;
+    await sync.set({ widgetPos: freshPos });
+    applyWidgetPositions();
+    ensureEditControls();
   });
   let resizeTimer;
   addEventListener('resize', () => {
@@ -3077,6 +3406,8 @@ function setupLayoutEditing() {
       if (!w) return;
       e.preventDefault();
       e.stopPropagation();
+      const snapBeforeResize = snapshotEditState();
+      if (w.dataset.widget === 'grid') ensureAllWidgetsFrozen();
       resizeBtn.setPointerCapture(e.pointerId);
       const r = w.getBoundingClientRect();
       const name = w.dataset.widget;
@@ -3092,7 +3423,7 @@ function setupLayoutEditing() {
         startW: r.width, startLeft: r.left,
         startScale: info ? info.val : 1,
         curScale: info ? info.val : 1,
-        others, snap: snapshotEditState()
+        others, snap: snapBeforeResize
       };
       return;
     }
@@ -3105,7 +3436,10 @@ function setupLayoutEditing() {
       .sort((a, b) => (a.r.width * a.r.height) - (b.r.width * b.r.height));
     const pick = hits[0];
     if (!pick) return;
-    const { el: w, r } = pick;
+    const snapBeforeDrag = snapshotEditState();
+    ensureAllWidgetsFrozen();
+    const { el: w } = pick;
+    const r = w.getBoundingClientRect();
     e.preventDefault();
     w.setPointerCapture(e.pointerId);
     w.classList.add('moving');
@@ -3114,7 +3448,7 @@ function setupLayoutEditing() {
       w, dx: e.clientX - r.left, dy: e.clientY - r.top,
       startX: r.left, startY: r.top,
       fixed: isFixedWidget(w.dataset.widget),
-      others, snap: snapshotEditState()
+      others, snap: snapBeforeDrag
     };
   });
 
@@ -3202,8 +3536,9 @@ function setupLayoutEditing() {
     const pad = 12;
     const minTop = drag.fixed ? pad : pad - scrollY;
     const r = drag.w.getBoundingClientRect();
+    const maxTop = drag.fixed ? Math.max(pad, vh - r.height - pad) : vh - Math.min(r.height, 80) - pad;
     let left = Math.max(pad, Math.min(e.clientX - drag.dx, vw - r.width - pad));
-    let top = Math.max(minTop, Math.min(e.clientY - drag.dy, vh - Math.min(r.height, vh - pad) - pad));
+    let top = Math.max(minTop, Math.min(e.clientY - drag.dy, maxTop));
 
     let snapXLine = null;
     let snapYLine = null;
@@ -3241,7 +3576,7 @@ function setupLayoutEditing() {
         tryY(o.top - gap - r.height, o.top - gap / 2);
       }
       left = Math.max(pad, Math.min(left, vw - r.width - pad));
-      top = Math.max(minTop, Math.min(top, vh - Math.min(r.height, vh - pad) - pad));
+      top = Math.max(minTop, Math.min(top, maxTop));
     }
 
     showGuideV(snapXLine);

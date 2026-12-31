@@ -1,7 +1,7 @@
 :root {
   --icon: 48px;
   --text: #fff;
-  --shadow: 0 1px 3px rgba(0, 0, 0, .6);
+  --shadow: 0 1px 3px rgba(0, 0, 0, .72), 0 2px 8px rgba(0, 0, 0, .36);
   --panel: #fff;
   --panel-text: #333;
   --accent: #4da3ff;
@@ -34,11 +34,27 @@ body { background: transparent; }
   background-size: cover;
   background-position: center;
 }
-#bg.image::after {
+#bg::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: var(--bg-photo, none);
+  background-size: cover;
+  background-position: center;
+  opacity: 0;
+  transition: opacity .35s ease;
+}
+#bg::after {
   content: "";
   position: absolute;
   inset: 0;
   background: rgba(0, 0, 0, var(--dim));
+  opacity: 0;
+  transition: opacity .35s ease;
+}
+#bg.image::before,
+#bg.image::after {
+  opacity: 1;
 }
 
 main {
@@ -233,7 +249,7 @@ main {
 
 .weather {
   --w-scale: 1;
-  position: fixed;
+  position: absolute;
   top: 18px;
   left: 22px;
   display: flex;
@@ -251,7 +267,7 @@ main {
   font: inherit;
   text-align: left;
   z-index: 2;
-  max-width: min(calc(460px * var(--w-scale)), calc(100vw - 32px));
+  max-width: min(calc(350px * var(--w-scale)), calc(100vw - 32px));
   user-select: none;
 }
 .weather[hidden] { display: none; }
@@ -288,7 +304,7 @@ main {
 
 .w-inline-hourly {
   display: flex;
-  gap: calc(4px * var(--w-scale));
+  gap: calc(3px * var(--w-scale));
   overflow-x: auto;
   max-width: 100%;
   padding-top: calc(4px * var(--w-scale));
@@ -296,9 +312,21 @@ main {
   scrollbar-width: none;
 }
 .w-inline-hourly::-webkit-scrollbar { display: none; }
+.fade-right:not(.fade-left) {
+  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 26px), transparent 100%);
+  mask-image: linear-gradient(90deg, #000 calc(100% - 26px), transparent 100%);
+}
+.fade-left:not(.fade-right) {
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 26px);
+  mask-image: linear-gradient(90deg, transparent 0, #000 26px);
+}
+.fade-left.fade-right {
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 24px, #000 calc(100% - 24px), transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0, #000 24px, #000 calc(100% - 24px), transparent 100%);
+}
 .w-mini-col {
   flex: 0 0 auto;
-  min-width: calc(42px * var(--w-scale));
+  min-width: calc(43px * var(--w-scale));
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -570,10 +598,10 @@ main {
 .f-tabs button.active { background: var(--accent); color: #fff; }
 
 .forecast {
-  position: fixed;
+  position: absolute;
   top: 76px;
   left: 16px;
-  z-index: 3;
+  z-index: 15;
   width: min(600px, calc(100vw - 32px));
   max-height: calc(100vh - 96px);
   overflow-y: auto;
@@ -725,8 +753,10 @@ main {
   opacity: 0;
   transition: opacity .15s, transform .15s;
 }
-.tile:hover .pin, .pin:focus-visible, .tile.pinned .pin { opacity: 1; }
-.pin:hover { transform: scale(1.15); }
+.tile:not(.pinned) .pin { filter: grayscale(1) drop-shadow(0 1px 2px rgba(0, 0, 0, .75)); }
+.tile:not(.pinned):hover .pin { opacity: .62; }
+.tile.pinned:hover .pin, .pin:focus-visible { opacity: 1; }
+.pin:hover { opacity: 1 !important; transform: scale(1.15); }
 
 /* ---------- dock & floating panels ---------- */
 .dock {
@@ -917,7 +947,7 @@ main {
 /* ---------- permanent to-do widget ---------- */
 .todo-widget {
   --t-scale: 1;
-  position: fixed;
+  position: absolute;
   top: 64px;
   right: 22px;
   z-index: 3;
@@ -1032,7 +1062,7 @@ main {
 /* ---------- permanent notes widget ---------- */
 .notes-widget {
   --n-scale: 1;
-  position: fixed;
+  position: absolute;
   bottom: 76px;
   right: 22px;
   z-index: 3;
@@ -1127,16 +1157,20 @@ main {
 /* ---------- recently visited strip inside grid ---------- */
 .recent-strip {
   grid-column: 1 / -1;
+  justify-self: center;
+  width: fit-content;
+  max-width: 100%;
   display: flex;
   align-items: center;
   gap: 8px;
   overflow-x: auto;
-  padding: 6px 10px;
+  padding: 6px 12px;
   margin-bottom: 4px;
-  border-radius: 12px;
-  background: rgba(20, 28, 24, .42);
+  border-radius: 999px;
+  background: rgba(20, 28, 24, .48);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, .1);
   scrollbar-width: none;
 }
 .recent-strip::-webkit-scrollbar { display: none; }
@@ -1194,6 +1228,7 @@ main {
   position: fixed;
   top: 18px;
   right: 22px;
+  z-index: 4;
   padding: 6px 14px;
   border-radius: 16px;
   border: 0;
@@ -1216,12 +1251,14 @@ main {
 .search-box[hidden] { display: none; }
 .search-box .search-form { margin-bottom: 0; }
 /* A widget with a saved position leaves the flow; JS sets left/top. */
-[data-widget].placed { position: absolute; margin: 0 !important; z-index: 3; }
-/* Overlay widgets stay above the page content wherever they are placed. */
-.weather.placed, .dock.placed, .focus-pill.placed, .todo-widget.placed, .notes-widget.placed { position: fixed; right: auto; bottom: auto; z-index: 4; }
+[data-widget].placed { position: absolute; right: auto; bottom: auto; margin: 0 !important; z-index: 3; }
+/* Floating chrome controls stay fixed on screen while scrolling. */
+.dock.placed, .focus-pill.placed { position: fixed; z-index: 4; }
 #grid.placed { max-width: none; z-index: 1; }
 .search-box.placed .search-form { margin-bottom: 0; }
 
+body.editing .clock-box:not(.placed),
+body.editing #grid:not(.placed) { position: relative; }
 body.editing [data-widget] {
   outline: 2px dashed rgba(255, 255, 255, .75);
   outline-offset: 6px;
@@ -1229,6 +1266,58 @@ body.editing [data-widget] {
   cursor: move;
   user-select: none;
 }
+
+.accent-row { justify-content: space-between; }
+.accent-row input[type="color"] {
+  width: 34px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid #d5d9df;
+  border-radius: 6px;
+  background: none;
+  cursor: pointer;
+}
+
+.pulse-focus {
+  animation: pulseFocus .85s ease;
+}
+@keyframes pulseFocus {
+  0%, 100% { box-shadow: 0 6px 24px rgba(0, 0, 0, .3); }
+  40% { box-shadow: 0 0 0 3px var(--accent), 0 8px 28px rgba(0, 0, 0, .38); }
+}
+
+.undo-toast {
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px 8px 16px;
+  border-radius: 999px;
+  background: rgba(20, 28, 24, .92);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, .15);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, .42);
+  color: #fff;
+  font-size: 13px;
+}
+.undo-toast[hidden] { display: none; }
+.undo-toast button {
+  padding: 4px 12px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.undo-toast button:hover { filter: brightness(1.1); }
 body.editing [data-widget]:hover { background: rgba(255, 255, 255, .08); }
 body.editing [data-widget] * { pointer-events: none; }
 body.editing [data-widget] .edit-del,

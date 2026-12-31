@@ -76,6 +76,8 @@
     <label class="wx-toggle"><input id="tmTransparent" type="checkbox"> Transparent background</label>
     <div id="tmClearSep" class="wx-sep" hidden></div>
     <button id="tmClear" type="button" class="wx-opt wx-danger" hidden><span>Clear completed</span></button>
+    <div class="wx-sep"></div>
+    <button id="tmHide" type="button" class="wx-opt"><span>Unpin from page</span></button>
   </div>
 
   <!-- Permanent Notes widget -->
@@ -91,6 +93,8 @@
   <div id="notesMenu" class="wx-menu" hidden role="menu" aria-label="Notes options">
     <div class="wx-menu-title">Notes widget</div>
     <label class="wx-toggle"><input id="nmTransparent" type="checkbox"> Transparent background</label>
+    <div class="wx-sep"></div>
+    <button id="nmHide" type="button" class="wx-opt"><span>Unpin from page</span></button>
   </div>
 
   <!-- Sites grid / icon right-click context menu -->
@@ -296,6 +300,8 @@
           <button id="restoreClock" type="button" hidden>+ Clock</button>
           <button id="restoreSearch" type="button" hidden>+ Search</button>
           <button id="restoreWeather" type="button" hidden>+ Weather</button>
+          <button id="restoreTodo" type="button" hidden>+ To-do</button>
+          <button id="restoreNotes" type="button" hidden>+ Notes</button>
         </div>
       </div>
     </fieldset>
@@ -377,6 +383,7 @@
         </label>
       </div>
       <label id="bgCreditRow" class="row"><input id="showCredit" type="checkbox"> Show photo info</label>
+      <label class="row accent-row"><span>Accent color</span><input id="accent" type="color" value="#4da3ff"></label>
     </fieldset>
 
     <fieldset>
@@ -395,6 +402,10 @@
 
   </aside>
 
+  <div id="undoToast" class="undo-toast" hidden role="status" aria-live="polite">
+    <span id="undoToastText"></span>
+    <button id="undoToastBtn" type="button">Undo</button>
+  </div>
 
   <script src="newtab.js"></script>
 </body>
